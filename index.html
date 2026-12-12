@@ -1,0 +1,558 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VR有機化学ビルダー（プロトタイプ）</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;font-family:sans-serif;background:#101418;color:#eee}
+  #ui{position:fixed;top:10px;left:10px;z-index:10;background:rgba(20,26,34,.88);border:1px solid #3a4656;
+      border-radius:12px;padding:12px 14px;max-width:340px;line-height:1.5}
+  #ui h1{font-size:16px;margin:0 0 6px}
+  #formula{font-size:22px;font-weight:bold;color:#8fd3ff;min-height:30px}
+  .row{display:flex;gap:6px;flex-wrap:wrap;margin:6px 0}
+  button{background:#243040;color:#eee;border:1px solid #4a5a70;border-radius:8px;padding:6px 10px;cursor:pointer;font-size:14px}
+  button:hover{background:#2f4055}
+  .atomBtn{font-weight:bold}
+  small{color:#aeb9c6}
+  #msg{color:#ffd27d;min-height:20px;font-size:13px}
+</style>
+<script type="importmap">
+{"imports":{
+  "three":"https://unpkg.com/three@0.160.0/build/three.module.js",
+  "three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"
+}}
+</script>
+</head>
+<body>
+<div id="ui">
+  <h1>VR有機化学ビルダー（プロトタイプ）</h1>
+  <div>最大の分子：<span id="formula">-</span></div>
+  <div class="row">
+    <button class="atomBtn" data-el="C">＋ C 炭素</button>
+    <button class="atomBtn" data-el="H">＋ H 水素</button>
+    <button class="atomBtn" data-el="O">＋ O 酸素</button>
+    <button class="atomBtn" data-el="N">＋ N 窒素</button>
+  </div>
+  <div class="row">
+    <button id="resetBtn">例分子に戻す</button>
+    <button id="clearBtn">全部消す</button>
+    <button id="gravBtn">重力：ON</button>
+  </div>
+  <div id="msg"></div>
+  <small>
+    VR：コントローラーのレイで原子を指してトリガーで掴む／離すと投げられる。左のパレットを撃つと原子が出る。結合を指してグリップで結合次数が変わる。<br>
+    PC：原子をドラッグで掴む／投げる。空きスペースのドラッグで視点回転、ホイールでズーム。結合をダブルクリックで次数変更。<br>
+    原子同士を近づけると価数が余っていれば自動で結合。強く引っぱると結合が切れる（強い結合ほど切れにくい）。
+  </small>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { VRButton } from 'three/addons/webxr/VRButton.js';
+
+// ---------- 定数 ----------
+const EL = {
+  C:{color:0x333333, r:0.070, valence:4, label:'C'},
+  H:{color:0xffffff, r:0.045, valence:1, label:'H'},
+  O:{color:0xe03131, r:0.062, valence:2, label:'O'},
+  N:{color:0x3050f8, r:0.062, valence:3, label:'N'},
+};
+// 結合解離エネルギー (kJ/mol) 相対値。キー: 元素ペア+次数
+const BDE = {'C-C-1':348,'C-C-2':614,'C-C-3':839,'C-H-1':413,'C-O-1':358,'C-O-2':745,
+             'O-H-1':463,'C-N-1':305,'C-N-2':615,'C-N-3':891,'N-H-1':391,'O-O-1':146,
+             'N-N-1':163,'H-H-1':436,'N-O-1':201,'N-O-2':607};
+function bde(a,b,order){
+  const k1=`${a}-${b}-${order}`, k2=`${b}-${a}-${order}`;
+  return BDE[k1] ?? BDE[k2] ?? 300*order;
+}
+const TABLE_Y = 0.78;            // テーブル天面の高さ (m)
+const MAX_ATOMS = 200;
+let gravityOn = true;
+
+// ---------- シーン ----------
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x101418);
+const camera = new THREE.PerspectiveCamera(60, innerWidth/innerHeight, 0.05, 100);
+camera.position.set(0, 1.55, 1.15);
+const renderer = new THREE.WebGLRenderer({antialias:true});
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+document.body.appendChild(renderer.domElement);
+document.body.appendChild(VRButton.createButton(renderer));
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0x334455, 1.1));
+const sun = new THREE.DirectionalLight(0xffffff, 1.6);
+sun.position.set(2,4,2); scene.add(sun);
+
+// 床とテーブル
+const floor = new THREE.Mesh(new THREE.PlaneGeometry(12,12),
+  new THREE.MeshStandardMaterial({color:0x1a212b}));
+floor.rotation.x = -Math.PI/2; scene.add(floor);
+const table = new THREE.Mesh(new THREE.BoxGeometry(1.9,0.05,1.0),
+  new THREE.MeshStandardMaterial({color:0x3d4b5c}));
+table.position.set(0, TABLE_Y-0.025, -0.55); scene.add(table);
+const legGeo = new THREE.BoxGeometry(0.05,TABLE_Y,0.05);
+const legMat = new THREE.MeshStandardMaterial({color:0x2a3442});
+for (const [x,z] of [[-0.9,-1.0],[0.9,-1.0],[-0.9,-0.1],[0.9,-0.1]]){
+  const leg = new THREE.Mesh(legGeo, legMat);
+  leg.position.set(x, TABLE_Y/2, z); scene.add(leg);
+}
+
+// ---------- 原子・結合 ----------
+const atoms = [];   // {el, mesh, vel:Vector3, heldBy}
+const bonds = [];   // {a, b, order, group, meshes[], rest}
+const sphereGeo = new THREE.SphereGeometry(1, 24, 18);
+const cylGeo = new THREE.CylinderGeometry(1,1,1,10,1,true);
+const bondMat = new THREE.MeshStandardMaterial({color:0xcfd8e3});
+const mats = {};
+for (const k in EL) mats[k] = new THREE.MeshStandardMaterial({color:EL[k].color, roughness:0.35});
+
+function makeLabel(text){
+  const c = document.createElement('canvas'); c.width=c.height=128;
+  const g = c.getContext('2d');
+  g.font='bold 84px sans-serif'; g.textAlign='center'; g.textBaseline='middle';
+  g.lineWidth=10; g.strokeStyle='rgba(0,0,0,.65)';
+  g.strokeText(text,64,68); g.fillStyle='#fff'; g.fillText(text,64,68);
+  const sp = new THREE.Sprite(new THREE.SpriteMaterial({
+    map:new THREE.CanvasTexture(c), transparent:true, depthTest:false}));
+  sp.scale.setScalar(0.09);
+  return sp;
+}
+const labelTex = {}; for (const k in EL) labelTex[k]=makeLabel(k);
+
+function spawnAtom(el, pos){
+  if (atoms.length >= MAX_ATOMS){ setMsg('原子の上限（200個）に達しました'); return null; }
+  const mesh = new THREE.Mesh(sphereGeo, mats[el]);
+  mesh.scale.setScalar(EL[el].r);
+  mesh.position.copy(pos);
+  const label = labelTex[el].clone();
+  label.position.set(0,0,0); label.scale.setScalar(1.5);
+  mesh.add(label);
+  scene.add(mesh);
+  const atom = {el, mesh, vel:new THREE.Vector3(), heldBy:null, id:atoms.length};
+  mesh.userData.atom = atom;
+  atoms.push(atom);
+  return atom;
+}
+function freeValence(atom){
+  let used = 0;
+  for (const b of bonds) if (b.a===atom || b.b===atom) used += b.order;
+  return EL[atom.el].valence - used;
+}
+function bondBetween(a,b){ return bonds.find(x=>(x.a===a&&x.b===b)||(x.a===b&&x.b===a)); }
+function restLength(a,b,order){
+  const base = EL[a.el].r + EL[b.el].r + 0.075;
+  return base * (order===1 ? 1 : order===2 ? 0.88 : 0.80);
+}
+function addBond(a,b,order=1){
+  if (bondBetween(a,b)) return null;
+  const group = new THREE.Group(); scene.add(group);
+  const bond = {a,b,order,group,meshes:[],rest:restLength(a,b,order)};
+  bonds.push(bond); rebuildBondMesh(bond);
+  return bond;
+}
+function rebuildBondMesh(bond){
+  for (const m of bond.meshes){ bond.group.remove(m); }
+  bond.meshes = [];
+  bond.mat = bondMat.clone();   // 伸び具合で色を変えるため結合ごとに持つ
+  const offsets = bond.order===1 ? [0] : bond.order===2 ? [-0.018,0.018] : [-0.026,0,0.026];
+  for (const off of offsets){
+    const m = new THREE.Mesh(cylGeo, bond.mat);
+    m.userData.bond = bond; m.userData.offset = off;
+    bond.group.add(m); bond.meshes.push(m);
+  }
+  bond.rest = restLength(bond.a, bond.b, bond.order);
+}
+const flashes = [];
+function breakBond(bond){
+  // 切断の瞬間に、掴んでいる手へ弾ける振動
+  for (const s of controllers)
+    if (s.held===bond.a || s.held===bond.b) pulse(s, 1.0, 140);
+  const mid = bond.a.mesh.position.clone().add(bond.b.mesh.position).multiplyScalar(0.5);
+  const f = new THREE.Mesh(sphereGeo, new THREE.MeshBasicMaterial({
+    color:0xffcc33, transparent:true, opacity:0.9}));
+  f.position.copy(mid); f.scale.setScalar(0.03); scene.add(f);
+  flashes.push({mesh:f, t:0});
+  scene.remove(bond.group);
+  bonds.splice(bonds.indexOf(bond),1);
+  cooldown.set(pairKey(bond.a,bond.b), performance.now()+1200);
+  setMsg(`結合が切れた！（${bond.a.el}-${bond.b.el}）`);
+}
+const cooldown = new Map();
+function pairKey(a,b){ return a.id<b.id ? a.id+'_'+b.id : b.id+'_'+a.id; }
+
+function cycleBond(bond){
+  const next = bond.order % 3 + 1;
+  const need = next - bond.order;
+  if (need > 0 && (freeValence(bond.a) < need || freeValence(bond.b) < need)){
+    setMsg('価数が足りないので次数を上げられません'); return;
+  }
+  bond.order = next; rebuildBondMesh(bond);
+  setMsg(`結合次数 → ${next}（${bond.a.el}${'=-≡'[next-1]}${bond.b.el}）`);
+}
+
+// ---------- 例分子 ----------
+function clearAll(){
+  for (const a of atoms) scene.remove(a.mesh);
+  for (const b of bonds) scene.remove(b.group);
+  atoms.length = 0; bonds.length = 0; cooldown.clear();
+}
+function molecule(origin, spec, bondSpec){
+  const made = spec.map(([el,x,y,z]) =>
+    spawnAtom(el, new THREE.Vector3(origin.x+x, origin.y+y, origin.z+z)));
+  for (const [i,j,o] of bondSpec) addBond(made[i], made[j], o||1);
+  return made;
+}
+function loadExamples(){
+  clearAll();
+  const y = TABLE_Y + 0.16;
+  // 水 H2O
+  molecule(new THREE.Vector3(-0.68,y,-0.55),
+    [['O',0,0,0],['H',-0.13,0.09,0],['H',0.13,0.09,0]], [[0,1],[0,2]]);
+  // メタン CH4
+  molecule(new THREE.Vector3(-0.34,y,-0.55),
+    [['C',0,0,0],['H',0.14,0.10,0],['H',-0.14,0.10,0],['H',0,-0.06,0.15],['H',0,-0.06,-0.15]],
+    [[0,1],[0,2],[0,3],[0,4]]);
+  // エタノール C2H6O（骨格＋H）
+  molecule(new THREE.Vector3(0.05,y,-0.55),
+    [['C',-0.22,0,0],['C',0,0,0],['O',0.20,0.06,0],
+     ['H',-0.30,0.12,0.06],['H',-0.30,-0.10,0.08],['H',-0.26,0.02,-0.14],
+     ['H',0.02,0.15,0.06],['H',0.02,-0.12,0.08],['H',0.30,0.14,0]],
+    [[0,1],[1,2],[0,3],[0,4],[0,5],[1,6],[1,7],[2,8]]);
+  // ベンゼン C6H6
+  const spec=[], bs=[];
+  for (let i=0;i<6;i++){
+    const t=i/6*Math.PI*2;
+    spec.push(['C', Math.cos(t)*0.20, Math.sin(t)*0.20, 0]);
+  }
+  for (let i=0;i<6;i++){
+    const t=i/6*Math.PI*2;
+    spec.push(['H', Math.cos(t)*0.34, Math.sin(t)*0.34, 0]);
+    bs.push([i,(i+1)%6, i%2?2:1]); bs.push([i,i+6]);
+  }
+  molecule(new THREE.Vector3(0.62,y+0.05,-0.55), spec, bs);
+  // アミノ基の例：アンモニア NH3
+  molecule(new THREE.Vector3(-0.68,y,-0.22),
+    [['N',0,0,0],['H',-0.13,-0.07,0.05],['H',0.13,-0.07,0.05],['H',0,-0.07,-0.14]],
+    [[0,1],[0,2],[0,3]]);
+  updateFormula();
+}
+
+// ---------- 分子式 ----------
+function updateFormula(){
+  const adj = new Map(atoms.map(a=>[a,[]]));
+  for (const b of bonds){ adj.get(b.a).push(b.b); adj.get(b.b).push(b.a); }
+  const seen = new Set(); let best = [];
+  for (const a of atoms){
+    if (seen.has(a)) continue;
+    const comp=[], stack=[a]; seen.add(a);
+    while (stack.length){
+      const cur = stack.pop(); comp.push(cur);
+      for (const n of adj.get(cur)) if (!seen.has(n)){ seen.add(n); stack.push(n); }
+    }
+    if (comp.length > best.length) best = comp;
+  }
+  const count = {};
+  for (const a of best) count[a.el] = (count[a.el]||0)+1;
+  const order = ['C','H','N','O'].filter(e=>count[e]);
+  const sub = n => n>1 ? String(n).split('').map(d=>'₀₁₂₃₄₅₆₇₈₉'[+d]).join('') : '';
+  document.getElementById('formula').textContent =
+    best.length ? order.map(e=>e+sub(count[e])).join('') : '-';
+}
+let msgTimer=null;
+function setMsg(t){
+  const el=document.getElementById('msg'); el.textContent=t;
+  clearTimeout(msgTimer); msgTimer=setTimeout(()=>el.textContent='',2600);
+}
+
+// ---------- VRパレット ----------
+const palette = [];
+['C','H','O','N'].forEach((el,i)=>{
+  const m = new THREE.Mesh(sphereGeo, mats[el]);
+  m.scale.setScalar(0.055);
+  m.position.set(-0.85, 1.35 - i*0.17, -0.55);
+  const label = labelTex[el].clone(); label.scale.setScalar(1.6); m.add(label);
+  m.userData.paletteEl = el;
+  scene.add(m); palette.push(m);
+});
+
+// ---------- コントローラー ----------
+const raycaster = new THREE.Raycaster();
+const tmpM = new THREE.Matrix4();
+const controllers = [];
+for (let i=0;i<2;i++){
+  const c = renderer.xr.getController(i);
+  const line = new THREE.Line(
+    new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3(0,0,-3)]),
+    new THREE.LineBasicMaterial({color:0x8fd3ff}));
+  c.add(line); scene.add(c);
+  const state = {c, held:null, prevPos:new THREE.Vector3(), vel:new THREE.Vector3(),
+                 inputSource:null, lastPulse:0};
+  controllers.push(state);
+  c.addEventListener('connected', e=>{ state.inputSource = e.data; });
+  c.addEventListener('disconnected', ()=>{ state.inputSource = null; });
+  c.addEventListener('selectstart', ()=>onSelectStart(state));
+  c.addEventListener('selectend', ()=>onSelectEnd(state));
+  c.addEventListener('squeezestart', ()=>onSqueeze(state));
+}
+// ---------- 触覚フィードバック ----------
+// 結合を引っぱるほど振動が強まり、切れた瞬間に弾ける。対応していない環境では黙って無効。
+function pulse(state, intensity, durationMs){
+  try {
+    const gp = state.inputSource && state.inputSource.gamepad;
+    if (!gp) return;
+    const act = gp.hapticActuators && gp.hapticActuators[0];
+    if (act && act.pulse) { act.pulse(Math.min(1, intensity), durationMs); return; }
+    if (gp.vibrationActuator && gp.vibrationActuator.playEffect)
+      gp.vibrationActuator.playEffect('dual-rumble', {
+        duration: durationMs,
+        strongMagnitude: Math.min(1, intensity),
+        weakMagnitude: Math.min(1, intensity * 0.7)});
+  } catch (e) { /* 振動なしでも遊べるので無視 */ }
+}
+function castFrom(controller){
+  tmpM.identity().extractRotation(controller.matrixWorld);
+  raycaster.ray.origin.setFromMatrixPosition(controller.matrixWorld);
+  raycaster.ray.direction.set(0,0,-1).applyMatrix4(tmpM);
+  return raycaster;
+}
+function onSelectStart(state){
+  const rc = castFrom(state.c);
+  const hitP = rc.intersectObjects(palette)[0];
+  if (hitP){
+    const el = hitP.object.userData.paletteEl;
+    const pos = new THREE.Vector3();
+    state.c.getWorldPosition(pos);
+    const dir = new THREE.Vector3(0,0,-1).applyQuaternion(state.c.getWorldQuaternion(new THREE.Quaternion()));
+    const atom = spawnAtom(el, pos.add(dir.multiplyScalar(0.35)));
+    if (atom){ state.held = atom; atom.heldBy = state; pulse(state, 0.3, 40); }
+    return;
+  }
+  const hit = rc.intersectObjects(atoms.map(a=>a.mesh))[0];
+  if (hit && !hit.object.userData.atom.heldBy){
+    state.held = hit.object.userData.atom;
+    state.held.heldBy = state;
+    state.held.vel.set(0,0,0);
+    pulse(state, 0.25, 35);
+  }
+}
+function onSelectEnd(state){
+  if (state.held){
+    state.held.vel.copy(state.vel).multiplyScalar(1.1);
+    state.held.heldBy = null; state.held = null;
+  }
+}
+function onSqueeze(state){
+  const rc = castFrom(state.c);
+  const meshes = bonds.flatMap(b=>b.meshes);
+  const hit = rc.intersectObjects(meshes)[0];
+  if (hit) cycleBond(hit.object.userData.bond);
+}
+
+// ---------- デスクトップ操作 ----------
+let dragAtom=null, orbiting=false, lastX=0,lastY=0, theta=0, phi=1.15, radius=1.35;
+let dragVel=new THREE.Vector3(), lastDragPos=new THREE.Vector3(), lastDragT=0;
+const dragPlane = new THREE.Plane();
+function pointerRay(e){
+  const r = renderer.domElement.getBoundingClientRect();
+  const v = new THREE.Vector2(((e.clientX-r.left)/r.width)*2-1, -((e.clientY-r.top)/r.height)*2+1);
+  raycaster.setFromCamera(v, camera);
+  return raycaster;
+}
+renderer.domElement.addEventListener('pointerdown', e=>{
+  if (renderer.xr.isPresenting) return;
+  const hit = pointerRay(e).intersectObjects(atoms.map(a=>a.mesh))[0];
+  if (hit){
+    dragAtom = hit.object.userData.atom;
+    dragAtom.heldBy = 'mouse'; dragAtom.vel.set(0,0,0);
+    const n = new THREE.Vector3(); camera.getWorldDirection(n);
+    dragPlane.setFromNormalAndCoplanarPoint(n, dragAtom.mesh.position);
+    lastDragPos.copy(dragAtom.mesh.position); lastDragT=performance.now();
+    dragVel.set(0,0,0);
+  } else { orbiting=true; lastX=e.clientX; lastY=e.clientY; }
+});
+addEventListener('pointermove', e=>{
+  if (dragAtom){
+    const p = new THREE.Vector3();
+    if (pointerRay(e).ray.intersectPlane(dragPlane, p)){
+      const now=performance.now(), dt=Math.max((now-lastDragT)/1000, 0.001);
+      dragVel.copy(p).sub(lastDragPos).divideScalar(dt);
+      lastDragPos.copy(p); lastDragT=now;
+      dragAtom.mesh.position.copy(p);
+    }
+  } else if (orbiting){
+    theta -= (e.clientX-lastX)*0.005;
+    phi = THREE.MathUtils.clamp(phi-(e.clientY-lastY)*0.005, 0.25, 1.5);
+    lastX=e.clientX; lastY=e.clientY;
+  }
+});
+addEventListener('pointerup', ()=>{
+  if (dragAtom){
+    dragAtom.vel.copy(dragVel).clampLength(0,4);
+    dragAtom.heldBy=null; dragAtom=null;
+  }
+  orbiting=false;
+});
+addEventListener('wheel', e=>{
+  radius = THREE.MathUtils.clamp(radius + e.deltaY*0.001, 0.6, 3.0);
+});
+renderer.domElement.addEventListener('dblclick', e=>{
+  const meshes = bonds.flatMap(b=>b.meshes);
+  const hit = pointerRay(e).intersectObjects(meshes)[0];
+  if (hit) cycleBond(hit.object.userData.bond);
+});
+
+// ---------- UI ----------
+document.querySelectorAll('.atomBtn').forEach(btn=>{
+  btn.addEventListener('click', ()=>{
+    const el = btn.dataset.el;
+    spawnAtom(el, new THREE.Vector3((Math.random()-0.5)*0.5, TABLE_Y+0.45, -0.55));
+  });
+});
+document.getElementById('resetBtn').addEventListener('click', loadExamples);
+document.getElementById('clearBtn').addEventListener('click', ()=>{ clearAll(); updateFormula(); });
+document.getElementById('gravBtn').addEventListener('click', e=>{
+  gravityOn = !gravityOn;
+  e.target.textContent = '重力：' + (gravityOn?'ON':'OFF');
+});
+
+// ---------- 物理 ----------
+const V = {d:new THREE.Vector3(), f:new THREE.Vector3(), mid:new THREE.Vector3(),
+           up:new THREE.Vector3(0,1,0), q:new THREE.Quaternion(), side:new THREE.Vector3()};
+function physics(dt){
+  dt = Math.min(dt, 0.033);
+  // コントローラー速度と保持
+  for (const s of controllers){
+    const p = new THREE.Vector3(); s.c.getWorldPosition(p);
+    if (dt>0) s.vel.copy(p).sub(s.prevPos).divideScalar(dt);
+    s.prevPos.copy(p);
+    if (s.held){
+      const target = p.clone();
+      const dir = new THREE.Vector3(0,0,-1).applyQuaternion(s.c.getWorldQuaternion(new THREE.Quaternion()));
+      target.add(dir.multiplyScalar(0.22));
+      s.held.mesh.position.lerp(target, 0.55);
+      s.held.vel.copy(s.vel);
+    }
+  }
+  // 重力・移動・床
+  for (const a of atoms){
+    if (!a.heldBy){
+      if (gravityOn) a.vel.y -= 3.2*dt;   // 遊びやすい弱めの重力
+      a.vel.multiplyScalar(0.995);
+      a.mesh.position.addScaledVector(a.vel, dt);
+    }
+    const p=a.mesh.position, r=EL[a.el].r;
+    const onTable = Math.abs(p.x)<0.95 && p.z>-1.05 && p.z<-0.05;
+    const floorY = (onTable ? TABLE_Y : 0) + r;
+    if (p.y < floorY){ p.y=floorY; if (a.vel.y<0) a.vel.y*=-0.45; a.vel.x*=0.85; a.vel.z*=0.85; }
+    p.x = THREE.MathUtils.clamp(p.x,-1.6,1.6);
+    p.z = THREE.MathUtils.clamp(p.z,-1.6,0.6);
+    p.y = Math.min(p.y, 2.4);
+  }
+  // 結合バネと切断
+  for (let i=bonds.length-1;i>=0;i--){
+    const b=bonds[i];
+    V.d.copy(b.b.mesh.position).sub(b.a.mesh.position);
+    const dist = Math.max(V.d.length(), 1e-5);
+    const energy = bde(b.a.el,b.b.el,b.order);
+    const breakLen = b.rest * (1 + energy/520);   // 強い結合ほど伸びに耐える
+    // 伸び具合 0〜1（切断しきい値で1）。色と振動の強さに使う
+    b.strain = THREE.MathUtils.clamp((dist - b.rest) / Math.max(breakLen - b.rest, 1e-5), 0, 1);
+    if (b.mat) b.mat.color.setHSL(0.58 - 0.58*b.strain, 0.25 + 0.75*b.strain, 0.85 - 0.25*b.strain);
+    if (dist > breakLen && (b.a.heldBy || b.b.heldBy || dist > breakLen*1.25)){
+      breakBond(b); continue;
+    }
+    const k = 26 + energy*0.055;                    // 剛性も結合エネルギー比例
+    const stretch = dist - b.rest;
+    V.f.copy(V.d).divideScalar(dist).multiplyScalar(k*stretch*dt);
+    if (!b.a.heldBy) b.a.vel.add(V.f);
+    if (!b.b.heldBy) b.b.vel.sub(V.f);
+    // 減衰（振動を抑える）
+    const rel = V.d.normalize().dot(
+      new THREE.Vector3().copy(b.b.vel).sub(b.a.vel));
+    const damp = rel*1.6*dt;
+    if (!b.a.heldBy) b.a.vel.addScaledVector(V.d, damp);
+    if (!b.b.heldBy) b.b.vel.addScaledVector(V.d, -damp);
+  }
+  // 原子同士の反発（重なり防止）と自動結合
+  const now = performance.now();
+  for (let i=0;i<atoms.length;i++) for (let j=i+1;j<atoms.length;j++){
+    const a=atoms[i], c=atoms[j];
+    V.d.copy(c.mesh.position).sub(a.mesh.position);
+    const dist = V.d.length(), minD = (EL[a.el].r+EL[c.el].r)*0.92;
+    if (dist < minD && dist > 1e-5){
+      const push = (minD-dist)*0.5;
+      V.d.divideScalar(dist);
+      if (!a.heldBy) a.mesh.position.addScaledVector(V.d,-push);
+      if (!c.heldBy) c.mesh.position.addScaledVector(V.d, push);
+    }
+    if (dist < 0.30 && !bondBetween(a,c)
+        && freeValence(a)>0 && freeValence(c)>0
+        && (cooldown.get(pairKey(a,c))||0) < now){
+      addBond(a,c,1);
+      setMsg(`結合した！ ${a.el}-${c.el}`);
+      for (const s of controllers)
+        if (s.held===a || s.held===c) pulse(s, 0.45, 50);   // くっついた感触
+    }
+  }
+  // 結合メッシュ更新
+  for (const b of bonds){
+    const pa=b.a.mesh.position, pb=b.b.mesh.position;
+    V.d.copy(pb).sub(pa); const len=V.d.length();
+    V.mid.copy(pa).add(pb).multiplyScalar(0.5);
+    V.q.setFromUnitVectors(V.up, V.d.clone().normalize());
+    V.side.set(1,0,0).applyQuaternion(V.q);
+    const thick = 0.013 * (1 - 0.45*(b.strain||0));   // 引っぱると細くなる
+    for (const m of b.meshes){
+      m.position.copy(V.mid).addScaledVector(V.side, m.userData.offset);
+      m.quaternion.copy(V.q);
+      m.scale.set(thick, len, thick);
+    }
+  }
+  // 引っぱり振動：掴んでいる原子につながる結合の最大の伸びに比例
+  for (const s of controllers){
+    if (!s.held || now - s.lastPulse < 60) continue;
+    let maxStrain = 0;
+    for (const b of bonds)
+      if (b.a===s.held || b.b===s.held) maxStrain = Math.max(maxStrain, b.strain||0);
+    if (maxStrain > 0.15){
+      pulse(s, 0.15 + 0.85*Math.pow(maxStrain, 1.5), 55);
+      s.lastPulse = now;
+    }
+  }
+  // フラッシュ
+  for (let i=flashes.length-1;i>=0;i--){
+    const f=flashes[i]; f.t+=dt;
+    f.mesh.scale.setScalar(0.03+f.t*0.35);
+    f.mesh.material.opacity = Math.max(0, 0.9-f.t*3);
+    if (f.t>0.35){ scene.remove(f.mesh); flashes.splice(i,1); }
+  }
+}
+
+// ---------- ループ ----------
+let lastT = performance.now(), formulaTick = 0;
+function animate(){
+  const now = performance.now();
+  const dt = (now-lastT)/1000; lastT = now;
+  physics(dt);
+  if (!renderer.xr.isPresenting){
+    camera.position.set(
+      Math.sin(theta)*Math.sin(phi)*radius,
+      0.95 + Math.cos(phi)*radius,
+      -0.55 + Math.cos(theta)*Math.sin(phi)*radius);
+    camera.lookAt(0, 0.95, -0.55);
+  }
+  if (++formulaTick % 20 === 0) updateFormula();
+  renderer.render(scene, camera);
+}
+loadExamples();
+renderer.setAnimationLoop(animate);
+addEventListener('resize', ()=>{
+  camera.aspect = innerWidth/innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>
